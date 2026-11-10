@@ -1663,10 +1663,13 @@ const HOME_BASE_KW = 0.45;     // median household draw with the heat pump off
 // cars), so the slot's total still matches the measured LoadPowerKw.
 const HOME_MIN_KW = 0.2; // the low end of the range Diego has observed live
 
-// Household load minus the cars, split into { home, heatPump } kW.
-function splitHouseLoadKw(loadKw, carsKw) {
+// Household load minus the cars, split into { home, heatPump } kW. The inference
+// above only applies while the system can run: with the thermostat switched OFF the
+// pump draws nothing, so the whole remainder is Home (cooking, laundry, the cars'
+// charging overhead the V×A reading misses).
+function splitHouseLoadKw(loadKw, carsKw, thermostatOff) {
     const remainder = Math.max(0, (loadKw || 0) - carsKw);
-    if (remainder <= HOME_ONLY_MAX_KW) return { home: remainder, heatPump: 0 };
+    if (thermostatOff || remainder <= HOME_ONLY_MAX_KW) return { home: remainder, heatPump: 0 };
     return { home: HOME_BASE_KW, heatPump: remainder - HOME_BASE_KW };
 }
 
@@ -1682,17 +1685,21 @@ function energyBalanceBySlot(dayData) {
         home: [], heatPump: [], model3: [], modelX: [], exported: [], pwIn: []
     };
 
+    // A sample now and then has no thermostat read (ThermostatMode null); carry the
+    // last known mode so one missed read doesn't put a pump bar on a day it was off.
+    let thermostatMode = null;
     for (const point of slots) {
         if (!point) {
             for (const key of Object.keys(series)) series[key].push(null);
             continue;
         }
+        if (point.ThermostatMode) thermostatMode = point.ThermostatMode;
 
         // What each car actually pulled from the house (measured V×A — see
         // homeChargingPowerKw); supercharging never crossed the house meter.
         let m3Kw = point.Model3IsCharging ? homeChargingPowerKw(point, 'Model3') : 0;
         let mxKw = point.ModelXIsCharging ? homeChargingPowerKw(point, 'ModelX') : 0;
-        const house = splitHouseLoadKw(point.LoadPowerKw, m3Kw + mxKw);
+        const house = splitHouseLoadKw(point.LoadPowerKw, m3Kw + mxKw, thermostatMode === 'OFF');
 
         // Enforce the Home floor (see HOME_MIN_KW). Take the shortfall from the
         // heat pump first since it's the larger, less certain estimate; only dip

@@ -39,6 +39,17 @@
     function remember(on) {
         try { on ? localStorage.setItem(SUBSCRIBED_KEY, '1') : localStorage.removeItem(SUBSCRIBED_KEY); } catch { }
     }
+    const UPLOAD_KEY = 'phoneAlertsUploaded';
+    const UPLOAD_GRACE_MS = 30 * 60 * 1000;
+    function rememberUpload(endpoint) {
+        try { localStorage.setItem(UPLOAD_KEY, JSON.stringify({ endpoint, at: Date.now() })); } catch { }
+    }
+    function uploadedRecently(endpoint) {
+        try {
+            const u = JSON.parse(localStorage.getItem(UPLOAD_KEY) || 'null');
+            return !!u && u.endpoint === endpoint && Date.now() - u.at < UPLOAD_GRACE_MS;
+        } catch { return false; }
+    }
     function wasSubscribed() {
         try { return localStorage.getItem(SUBSCRIBED_KEY) === '1'; } catch { return false; }
     }
@@ -106,20 +117,19 @@
         }
         const [config, registration] = await Promise.all([pushConfig(), navigator.serviceWorker.ready]);
         if (!config.subscriptionUploadUrl) throw new Error(TAKEN);
-        let subscription = await registration.pushManager.getSubscription();
-        const key = subscription && subscription.options && subscription.options.applicationServerKey;
-        if (key && toBase64Url(key) !== config.vapidPublicKey) {
-            // Subscribed under keys the collector no longer signs with.
-            await subscription.unsubscribe();
-            subscription = null;
-        }
-        subscription = subscription || await registration.pushManager.subscribe({
+        // Always start from a fresh subscription. The slot is open only when the collector holds
+        // none, so any subscription this device still has is one the push service already
+        // dropped (HTTP 410) — Safari keeps it anyway, and re-sending it changes nothing (11/9).
+        const old = await registration.pushManager.getSubscription();
+        if (old) await old.unsubscribe();
+        const subscription = await registration.pushManager.subscribe({
             userVisibleOnly: true,
             applicationServerKey: fromBase64Url(config.vapidPublicKey)
         });
         await upload(subscription, config);
         current = subscription;
         remember(true);
+        rememberUpload(subscription.endpoint);
         show(true);
     }
 
@@ -169,12 +179,14 @@
         .then(() => navigator.serviceWorker.ready)
         .then(registration => Promise.all([registration.pushManager.getSubscription(), configLoaded]))
         .then(([subscription, config]) => {
-            if (subscription && Notification.permission === 'granted') {
+            // An open slot means the collector holds no subscription. Unless this device uploaded
+            // just now (the collector closes the slot within one 15-min run), the one it still
+            // has was dropped: offer 🔕 so a tap makes a fresh one, never re-upload the dead one.
+            if (subscription && Notification.permission === 'granted'
+                && (!config.subscriptionUploadUrl || uploadedRecently(subscription.endpoint))) {
                 current = subscription;
                 remember(true);
                 show(true);
-                // While the slot is still open, hand it over again in case the first upload never arrived.
-                if (config.subscriptionUploadUrl) return upload(subscription, config);
             } else if (config.subscriptionUploadUrl) {
                 show(false);
             } else if (wasSubscribed()) {
