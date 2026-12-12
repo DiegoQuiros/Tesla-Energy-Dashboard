@@ -332,16 +332,9 @@ const SHARED_CONFIG = {
         // a car below it is protected (the heat pump sheds first); at or above it the car is
         // stopped first, and the afternoon forecast stop (rule A2) may stop it.
         "CAR_PRIORITY_SOC_PERCENT": 35,
-        // Rule A2, the forecast stop (Diego, 2026-09-28: "I'd stop the car around 3:50 when
-        // the pack was ~96% so it could refill to 100%"): from this hour on, with the pack
-        // below TARGET and draining, a charging car at/above CAR_PRIORITY_SOC_PERCENT is stopped
-        // when the day forecast says the pack misses full (BANK_ENTER_PERCENT, was TARGET until
-        // 2026-10-08) with it charging but reaches it
-        // without — the start gate's test run in reverse. 3 PM, not noon: replaying the
-        // 9/11-9/28 afternoons, every noon-2 PM firing (9/13, 9/24, 9/25, 9/27) was a car that
-        // kept charging while the pack still reached 100% — below 97% the house fills the pack
-        // first, which the forecast's co-charging model does not know.
-        "FORECAST_STOP_START_HOUR": 15,
+        // Rule A2, the forecast stop, has no start hour since 2026-12-10 (was FORECAST_STOP_START_HOUR
+        // = 15, with the pack draining): it runs whenever the sun is up (SUNRISE_SOLAR_KW) and the
+        // pack is below TARGET, and stops at the last cycle that still fills. See car-charging.md.
         "CAR_PRIORITY_HOLD_F": 81,
         "COMFORT_MIN_F": 76,             // coolest allowed cool setpoint (only reached when excess solar would otherwise be wasted)
         // Resting DAYTIME cool setpoint — where the house sits unless a rule has a reason to
@@ -406,6 +399,20 @@ const SHARED_CONFIG = {
             "MODEL_3": 1.5,              // was 2.5 until 2026-07-27; managed-start drains vanish once surplus >= ~2 kW (this + margin)
             "MODEL_X": 2.5               // was 3.6; kept higher than M3 — MX opens harder (med 3.4-4.8 kW) and has only been
                                          // solar-managed since May 2026 (0 managed starts before), so only ~3 months of evidence
+        },
+
+        // What a car the forecast STARTS draws while the pack is below full (2026-12-10).
+        // Off-grid with the pack below 97%, both cars hold a steady ~12–14 A whatever the sun:
+        // every fixture sample 9/11–12/10 — Model 3 median 2.8 kW (2.7–2.9 kW at < 4, 4–6 and
+        // ≥ 6 kW of sun over the house), Model X 3.4 kW (3.0–3.5) — and only above 97% do they
+        // follow the surplus up (M3 4.0–5.2, MX 3.6–6.0 kW). The sim opens a started car at
+        // min(request, this); above it the car still takes the surplus the pack no longer needs.
+        // It used to open at the 5 A floor (MIN_EV_CHARGE_KW, 1.2 kW): 12/10 8:30 rule E started
+        // the Model X at a 13% pack on a "still fills" forecast; it drew 3.4 kW until 14:00 and the
+        // pack peaked at 55%.
+        "CO_CHARGE_DRAW_KW": {
+            "MODEL_3": 2.8,
+            "MODEL_X": 3.4
         },
 
         // Headroom the solar surplus must have OVER the car's insisted-on opening draw
