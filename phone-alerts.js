@@ -14,7 +14,11 @@
 // answering 201 for the old endpoint, so the collector believes every alert went out (10/12:
 // 17 accepted, 2 shown). The only sign is on the phone, so the device that subscribed
 // remembers it (localStorage) and, if it later finds no subscription while the slot is closed,
-// shows a red warning instead of hiding the button. The fix needs the PC: push-reset reopens the slot.
+// shows a red warning instead of hiding the button. Tapping it repairs alerts on the spot:
+// push-config.json keeps the upload URL as repairUploadUrl, every upload carries a secret key
+// this device made up (localStorage), and the collector lets a newer subscription with the
+// owner's key replace the old one. Tapping 🔔 offers the same refresh, for when alerts stop
+// while the button still says on. Only if the key is gone too does it need push-reset on the PC.
 
 (function () {
     const button = document.getElementById('alertsButton');
@@ -53,6 +57,17 @@
     function wasSubscribed() {
         try { return localStorage.getItem(SUBSCRIBED_KEY) === '1'; } catch { return false; }
     }
+    // The secret that proves a later upload comes from this device. Made only when this
+    // device takes an open slot or adopts its own stored subscription — never during a
+    // repair, where a new key would not match the owner's and the upload would be ignored.
+    const DEVICE_KEY = 'phoneAlertsDeviceKey';
+    function deviceKey() {
+        try { return localStorage.getItem(DEVICE_KEY); } catch { return null; }
+    }
+    function newDeviceKey() {
+        const key = toBase64Url(crypto.getRandomValues(new Uint8Array(24)));
+        try { localStorage.setItem(DEVICE_KEY, key); return key; } catch { return null; }
+    }
 
     function show(on) {
         lost = false;
@@ -70,7 +85,7 @@
         button.textContent = '⚠ Alerts lost';
         button.classList.remove('on');
         button.classList.add('lost');
-        button.title = 'This device stopped receiving phone alerts. Tap for how to fix it.';
+        button.title = 'This device stopped receiving phone alerts. Tap to turn them back on.';
         button.hidden = false;
     }
 
@@ -93,15 +108,17 @@
     // 201 = stored. The upload URL may create but never overwrite, so a subscription stored
     // earlier comes back 403 UnauthorizedBlobOverwrite — success too. A revoked URL (another
     // device got there first) is a 403 with AuthenticationFailed.
-    async function upload(subscription, config) {
+    async function upload(subscription, uploadUrl, key) {
         const json = subscription.toJSON();
-        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(json.endpoint));
+        // The key is part of the name so a device can store its key next to a subscription
+        // it uploaded before keys existed (same endpoint, and the URL never overwrites).
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(json.endpoint + (key ? '|' + key : '')));
         const name = Array.from(new Uint8Array(digest).slice(0, 16), b => b.toString(16).padStart(2, '0')).join('');
-        const [container, sas] = config.subscriptionUploadUrl.split('?');
+        const [container, sas] = uploadUrl.split('?');
         const response = await fetch(`${container}/${name}.json?${sas}`, {
             method: 'PUT',
             headers: { 'x-ms-blob-type': 'BlockBlob', 'Content-Type': 'application/json', 'If-None-Match': '*' },
-            body: JSON.stringify({ endpoint: json.endpoint, keys: json.keys, createdUtc: new Date().toISOString() })
+            body: JSON.stringify({ endpoint: json.endpoint, keys: json.keys, createdUtc: new Date().toISOString(), deviceKey: key || undefined })
         });
         const code = response.headers.get('x-ms-error-code');
         if (response.ok || response.status === 409 || code === 'UnauthorizedBlobOverwrite') return;
@@ -116,21 +133,44 @@
             return;
         }
         const [config, registration] = await Promise.all([pushConfig(), navigator.serviceWorker.ready]);
-        if (!config.subscriptionUploadUrl) throw new Error(TAKEN);
-        // Always start from a fresh subscription. The slot is open only when the collector holds
-        // none, so any subscription this device still has is one the push service already
-        // dropped (HTTP 410) — Safari keeps it anyway, and re-sending it changes nothing (11/9).
+        // Open slot: any device may take it. Taken: only its owner may replace its own
+        // subscription, which takes the key it uploaded before and the repair URL.
+        const repairing = !config.subscriptionUploadUrl;
+        if (repairing && !canRepair(config)) throw new Error(wasSubscribed() ? LOST : TAKEN);
+        const uploadUrl = repairing ? config.repairUploadUrl : config.subscriptionUploadUrl;
+        const key = repairing ? deviceKey() : (deviceKey() || newDeviceKey());
+        // Always start from a fresh subscription: one this device still holds is either dropped
+        // by the push service (HTTP 410 — Safari keeps it anyway, 11/9) or the one being
+        // repaired, and re-sending it changes nothing.
         const old = await registration.pushManager.getSubscription();
         if (old) await old.unsubscribe();
         const subscription = await registration.pushManager.subscribe({
             userVisibleOnly: true,
             applicationServerKey: fromBase64Url(config.vapidPublicKey)
         });
-        await upload(subscription, config);
+        await upload(subscription, uploadUrl, key);
         current = subscription;
         remember(true);
         rememberUpload(subscription.endpoint);
         show(true);
+    }
+
+    // This device owns the taken slot and still has the key that proves it.
+    function canRepair(config) {
+        return !!config.repairUploadUrl && wasSubscribed() && !!deviceKey();
+    }
+
+    // Alerts say on but nothing arrives (Apple keeps accepting a subscription the phone no
+    // longer honours): offer a fresh one before offering to turn alerts off.
+    async function refreshOrDisable() {
+        const config = await pushConfig();
+        if (canRepair(config) && !config.subscriptionUploadUrl
+            && confirm('Alerts not arriving? OK makes a fresh connection for this device.\n\nCancel for other options.')) {
+            await enable();
+            alert('Alerts refreshed. The next alert should reach this device.');
+            return;
+        }
+        await disable();
     }
 
     async function disable() {
@@ -149,17 +189,17 @@
                 : "This browser can't receive push alerts.");
             return;
         }
-        if (lost) {
-            alert(LOST);
-            return;
-        }
         button.disabled = true;
         try {
-            if (current && Notification.permission === 'granted') await disable();
+            if (lost) {
+                await enable(); // repairs with this device's key, or throws LOST if it can't
+                alert('Alerts are back on for this device.');
+            }
+            else if (current && Notification.permission === 'granted') await refreshOrDisable();
             else await enable();
         } catch (err) {
             console.error('Phone alerts:', err);
-            alert(err.message === TAKEN ? TAKEN : `Couldn't turn alerts on: ${err.message}`);
+            alert(err.message === TAKEN || err.message === LOST ? err.message : `Couldn't turn alerts on: ${err.message}`);
             if (err.message === TAKEN) button.hidden = true;
         } finally {
             button.disabled = false;
@@ -187,6 +227,16 @@
                 current = subscription;
                 remember(true);
                 show(true);
+                // Subscribed before device keys existed: store a key next to that subscription
+                // now, so this device can repair itself later. Its endpoint is the proof.
+                if (!config.subscriptionUploadUrl && config.repairUploadUrl && !deviceKey()) {
+                    const key = newDeviceKey();
+                    if (key) upload(subscription, config.repairUploadUrl, key)
+                        .catch(err => {
+                            try { localStorage.removeItem(DEVICE_KEY); } catch { }
+                            console.warn('Phone alerts:', err.message || err);
+                        });
+                }
             } else if (config.subscriptionUploadUrl) {
                 show(false);
             } else if (wasSubscribed()) {
